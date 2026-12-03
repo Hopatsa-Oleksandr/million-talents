@@ -201,4 +201,12 @@ export type PeerPacket =
     }
   | {
       type: 'RETURN_TO_LOBBY';
+    }
+    | {
+      type: 'PING';
+      t: number;
+    }
+  | {
+      type: 'PONG';
+      t: number;
     };

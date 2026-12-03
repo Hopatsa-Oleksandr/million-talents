@@ -5,9 +5,11 @@ import {
   Copy,
   Crown,
   Gift,
+  Link2,
   Loader2,
   LogOut,
   Play,
+  Send,
   Settings,
   Swords,
   User,
@@ -16,6 +18,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { QuestionPoolStats } from '../game/aiGenerator';
+import { ConnectionStatus } from '../game/network';
 import {
   AudioSettings,
   CustomPrizes,
@@ -33,7 +36,7 @@ interface LobbyProps {
   roomCode: string;
   isHost: boolean;
   isConnectedToRoom: boolean;
-  connectionStatus: 'idle' | 'connecting' | 'connected' | 'error';
+  connectionStatus: ConnectionStatus;
   connectionMessage: string;
   players: PlayerInfo[];
   poolStats: QuestionPoolStats;
@@ -45,6 +48,31 @@ interface LobbyProps {
   onLeaveRoom: () => void;
   onStartGame: () => void;
 }
+
+const copyTextWithFallback = async (text: string): Promise<boolean> => {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback for restricted iframes
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+};
 
 export const Lobby: React.FC<LobbyProps> = ({
   playerName,
@@ -67,11 +95,16 @@ export const Lobby: React.FC<LobbyProps> = ({
   onStartGame,
 }) => {
   const [joinCodeInput, setJoinCodeInput] = useState('');
-  const [copied, setCopied] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
   const [prizesExpanded, setPrizesExpanded] = useState(false);
 
   const isOnlineMode = settings.mode !== 'solo';
   const canEditSettings = !isConnectedToRoom || isHost;
+
+  const inviteUrl = roomCode
+    ? `${window.location.origin}${window.location.pathname}?room=${roomCode}`
+    : '';
 
   const setMode = (mode: GameMode) => {
     if (!canEditSettings) return;
@@ -103,13 +136,25 @@ export const Lobby: React.FC<LobbyProps> = ({
 
   const handleCopyCode = async () => {
     if (!roomCode) return;
-    try {
-      await navigator.clipboard.writeText(roomCode);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // ignore clipboard errors inside restricted iframes
+    if (await copyTextWithFallback(roomCode)) {
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 1800);
     }
+  };
+
+  const handleCopyInviteLink = async () => {
+    if (!inviteUrl) return;
+    if (await copyTextWithFallback(inviteUrl)) {
+      setCopiedLink(true);
+      window.setTimeout(() => setCopiedLink(false), 2000);
+    }
+  };
+
+  const handleShareTelegram = () => {
+    if (!inviteUrl) return;
+    const text = `✨ Заходи в «Миллион Талантов»! Комната ${roomCode} — нажми на ссылку, войдёшь автоматически:`;
+    const tgUrl = `https://t.me/share/url?url=${encodeURIComponent(inviteUrl)}&text=${encodeURIComponent(text)}`;
+    window.open(tgUrl, '_blank', 'noopener,noreferrer');
   };
 
   const maxPlayers = settings.mode === 'coop' ? 2 : 4;
@@ -121,7 +166,6 @@ export const Lobby: React.FC<LobbyProps> = ({
 
   return (
     <div className="h-[100dvh] w-full flex flex-col overflow-hidden">
-      {/* Clean 3-Zone Top Bar */}
       <header className="flex items-center justify-between gap-4 px-4 sm:px-8 py-3 border-b border-slate-300/10 bg-[#050c24]/70 backdrop-blur-md shrink-0">
         <div className="font-display text-base sm:text-xl font-bold tracking-wide text-amber-300 whitespace-nowrap shrink-0">
           Миллион Талантов
@@ -159,12 +203,9 @@ export const Lobby: React.FC<LobbyProps> = ({
         </div>
       </header>
 
-      {/* Main Centered Studio Lobby Content */}
       <main className="flex-1 overflow-y-auto studio-scroll px-4 sm:px-8 py-4 sm:py-6 flex flex-col justify-start lg:justify-center">
         <div className="w-full max-w-5xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-7 items-stretch">
-          {/* Left Column: Show Identity & Mode Selector */}
           <div className="lg:col-span-7 flex flex-col justify-between gap-4">
-            {/* Hero Title Block */}
             <div className="text-center lg:text-left space-y-2">
               <div className="text-xs font-medium text-amber-300/90 tracking-wide">
                 Библейская телеигра-викторина · 15 ступеней Писания
@@ -181,7 +222,6 @@ export const Lobby: React.FC<LobbyProps> = ({
               </p>
             </div>
 
-            {/* Game Mode Selector */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               {(
                 [
@@ -232,7 +272,6 @@ export const Lobby: React.FC<LobbyProps> = ({
               })}
             </div>
 
-            {/* Player Name + Timer Controls */}
             <div className="bg-[#081332]/82 backdrop-blur-md border border-slate-300/15 rounded-2xl p-4 space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <label className="block space-y-1.5">
@@ -282,7 +321,6 @@ export const Lobby: React.FC<LobbyProps> = ({
                 </div>
               </div>
 
-              {/* Optional Family / Real Prizes */}
               {settings.mode !== 'duel' && (
                 <div className="pt-1 border-t border-slate-300/10">
                   <button
@@ -333,7 +371,6 @@ export const Lobby: React.FC<LobbyProps> = ({
             </div>
           </div>
 
-          {/* Right Column: Room / Start Panel */}
           <div className="lg:col-span-5 flex flex-col justify-between bg-[#081332]/86 backdrop-blur-xl border border-amber-300/25 rounded-2xl p-5 shadow-2xl gap-4">
             {!isOnlineMode ? (
               <div className="space-y-4">
@@ -423,44 +460,65 @@ export const Lobby: React.FC<LobbyProps> = ({
                   </div>
                 ) : (
                   <div className="space-y-3">
-                    {/* Room Code Banner */}
-                    <div className="rounded-xl bg-[#040b24] border border-amber-300/40 p-3 flex items-center justify-between gap-2">
-                      <div>
-                        <div className="text-[11px] text-slate-400">Код комнаты</div>
-                        <div className="font-mono-tabular text-2xl font-extrabold tracking-[0.22em] text-amber-300">
-                          {roomCode}
+                    <div className="rounded-xl bg-[#040b24] border border-amber-300/40 p-3 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <div className="text-[11px] text-slate-400">Код комнаты</div>
+                          <div className="font-mono-tabular text-2xl font-extrabold tracking-[0.22em] text-amber-300">
+                            {roomCode}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={handleCopyCode}
+                            className="px-3 py-2 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-xs font-semibold text-slate-200 flex items-center gap-1.5 cursor-pointer"
+                          >
+                            {copiedCode ? (
+                              <>
+                                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                                <span>Скопировано</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3.5 h-3.5" />
+                                <span>Код</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={onLeaveRoom}
+                            aria-label="Выйти из комнаты"
+                            className="p-2 rounded-lg bg-rose-950/70 hover:bg-rose-900/80 text-rose-300 cursor-pointer"
+                          >
+                            <LogOut className="w-4 h-4" />
+                          </button>
                         </div>
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={handleCopyCode}
-                          className="px-3 py-2 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-xs font-semibold text-slate-200 flex items-center gap-1.5 cursor-pointer"
-                        >
-                          {copied ? (
-                            <>
-                              <Check className="w-3.5 h-3.5 text-emerald-400" />
-                              <span>Скопировано</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-3.5 h-3.5" />
-                              <span>Копировать</span>
-                            </>
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={onLeaveRoom}
-                          aria-label="Выйти из комнаты"
-                          className="p-2 rounded-lg bg-rose-950/70 hover:bg-rose-900/80 text-rose-300 cursor-pointer"
-                        >
-                          <LogOut className="w-4 h-4" />
-                        </button>
-                      </div>
+
+                      {roomCode && (
+                        <div className="flex flex-wrap gap-2 pt-1 border-t border-slate-800/80">
+                          <button
+                            type="button"
+                            onClick={handleCopyInviteLink}
+                            className="flex-1 min-w-[130px] h-9 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                          >
+                            {copiedLink ? <Check className="w-3.5 h-3.5" /> : <Link2 className="w-3.5 h-3.5" />}
+                            <span>{copiedLink ? 'Скопировано!' : 'Ссылка'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleShareTelegram}
+                            className="flex-1 min-w-[130px] h-9 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                            <span>В Telegram</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
 
-                    {/* Connected Players List */}
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between text-xs text-slate-400">
                         <span>Участники в студии</span>
@@ -499,7 +557,6 @@ export const Lobby: React.FC<LobbyProps> = ({
               </div>
             )}
 
-            {/* Primary Start CTA */}
             <div className="pt-2 border-t border-slate-300/10">
               {isOnlineMode && isConnectedToRoom && !isHost ? (
                 <div className="w-full py-3.5 px-4 rounded-xl bg-slate-900/70 border border-slate-700 text-center text-xs sm:text-sm text-slate-300">

@@ -2,21 +2,21 @@ import Peer, { DataConnection, MediaConnection } from 'peerjs';
 import { PeerPacket, PlayerInfo, RoomSettings } from './types';
 
 const PEER_PREFIX = 'mt-talents-room-';
+const PING_INTERVAL_MS = 4_000;
+const HEARTBEAT_TIMEOUT_MS = 12_000;
+const RECONNECT_INTERVAL_MS = 7_000;
 
 export type NetworkRole = 'none' | 'host' | 'client';
+export type ConnectionStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'error';
 
 export interface NetworkCallbacks {
   onPacket: (packet: PeerPacket, fromPeerId: string) => void;
-  onConnectionStatus?: (status: 'idle' | 'connecting' | 'connected' | 'error', message?: string) => void;
+  onConnectionStatus?: (status: ConnectionStatus, message?: string) => void;
   onPeerDisconnect?: (peerId: string) => void;
   onMicStateChange?: (available: boolean) => void;
   onAudioLevel?: (level: number) => void;
 }
 
-/**
- * PeerJS Host-Authoritative Multiplayer + Zero-Latency PTT Mesh Voice Manager.
- * Works purely on static hosting (Vercel) using 4-digit room codes.
- */
 class NetworkManager {
   private peer: Peer | null = null;
   private role: NetworkRole = 'none';
@@ -24,23 +24,34 @@ class NetworkManager {
   private localPlayerId = '';
   private localPlayerName = '';
 
-  // Data connections: host keeps map of client peerId -> conn; client keeps hostConn
   private hostConn: DataConnection | null = null;
   private clientConns: Map<string, DataConnection> = new Map();
 
-  // Persistent WebRTC PTT voice stream (initially audioTrack.enabled = false)
   private localStream: MediaStream | null = null;
   private mediaCalls: Map<string, MediaConnection> = new Map();
   private remoteAudios: Map<string, HTMLAudioElement> = new Map();
   private micAvailable = false;
 
-  // Audio waveform analyser (local or active remote stream)
   private analyserCtx: AudioContext | null = null;
   private analyserNode: AnalyserNode | null = null;
   private analyserRaf: number | null = null;
   private analyserData = new Uint8Array(32);
 
   private callbacks: NetworkCallbacks | null = null;
+
+  private intentionalDisconnect = false;
+  private hasEverConnected = false;
+  private isAttemptingReconnect = false;
+  private pingTimer: number | null = null;
+  private reconnectTimer: number | null = null;
+  private lastActivityTs = 0;
+
+  constructor() {
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', this.handleNetworkBack);
+      document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    }
+  }
 
   public setCallbacks(cb: NetworkCallbacks | null): void {
     this.callbacks = cb;
@@ -62,8 +73,32 @@ class NetworkManager {
     return this.micAvailable;
   }
 
+  public isConnected(): boolean {
+    if (this.role === 'client') {
+      return Boolean(this.hostConn && this.hostConn.open);
+    }
+    if (this.role === 'host') {
+      return Boolean(this.peer && !this.peer.destroyed && !this.peer.disconnected && this.peer.open);
+    }
+    return false;
+  }
+
   public generateRoomCode(): string {
     return Math.floor(1000 + Math.random() * 9000).toString();
+  }
+
+  private createPeerInstance(peerId?: string): Peer {
+    const options = {
+      debug: 0,
+      config: {
+        iceServers: [
+          { urls: 'stun:stun.l.google.com:19302' },
+          { urls: 'stun:stun1.l.google.com:19302' },
+          { urls: 'stun:stun2.l.google.com:19302' },
+        ],
+      },
+    };
+    return peerId ? new Peer(peerId, options) : new Peer(options);
   }
 
   public async requestMicrophoneSilently(): Promise<boolean> {
@@ -89,7 +124,6 @@ class NetworkManager {
         video: false,
       });
 
-      // Muted by default until PTT button is held
       stream.getAudioTracks().forEach((track) => {
         track.enabled = false;
       });
@@ -123,7 +157,7 @@ class NetworkManager {
       source.connect(this.analyserNode);
       this.startAnalyserLoop();
     } catch {
-      // ignore analyser init issues
+      // ignore
     }
   }
 
@@ -162,6 +196,8 @@ class NetworkManager {
 
   public async hostRoom(playerName: string): Promise<{ roomCode: string; playerId: string }> {
     this.disconnect();
+    this.intentionalDisconnect = false;
+    this.hasEverConnected = false;
     this.role = 'host';
     this.localPlayerName = playerName.trim() || 'Ведущий';
     this.roomCode = this.generateRoomCode();
@@ -172,20 +208,26 @@ class NetworkManager {
     void this.requestMicrophoneSilently();
 
     return new Promise((resolve, reject) => {
-      const peer = new Peer(peerId, {
-        debug: 0,
-      });
+      const peer = this.createPeerInstance(peerId);
       this.peer = peer;
 
+      let settled = false;
       const timeout = window.setTimeout(() => {
-        reject(new Error('Не удалось подключиться к серверу PeerJS. Проверьте интернет.'));
-      }, 12000);
+        if (!settled) {
+          settled = true;
+          reject(new Error('Не удалось подключиться к серверу PeerJS. Проверьте интернет.'));
+        }
+      }, 12_000);
 
       peer.on('open', (id) => {
         window.clearTimeout(timeout);
         this.localPlayerId = id;
+        this.hasEverConnected = true;
         this.callbacks?.onConnectionStatus?.('connected', `Комната ${this.roomCode} открыта`);
-        resolve({ roomCode: this.roomCode, playerId: id });
+        if (!settled) {
+          settled = true;
+          resolve({ roomCode: this.roomCode, playerId: id });
+        }
       });
 
       peer.on('connection', (conn) => {
@@ -196,13 +238,24 @@ class NetworkManager {
         this.handleIncomingMediaCall(call);
       });
 
-      peer.on('error', (err) => {
+      peer.on('disconnected', () => {
+        if (!this.intentionalDisconnect && this.hasEverConnected) {
+          this.scheduleReconnect('Связь с сервером потеряна — восстанавливаем комнату…');
+        }
+      });
+
+      peer.on('error', (err: Error & { type?: string }) => {
         window.clearTimeout(timeout);
-        this.callbacks?.onConnectionStatus?.(
-          'error',
-          err?.message || 'Ошибка соединения комнаты'
-        );
-        reject(err);
+        if (!settled) {
+          settled = true;
+          this.callbacks?.onConnectionStatus?.(
+            'error',
+            err?.message || 'Ошибка соединения комнаты'
+          );
+          reject(err);
+        } else if (!this.intentionalDisconnect) {
+          this.scheduleReconnect('Переподключаем студийную комнату…');
+        }
       });
     });
   }
@@ -217,6 +270,8 @@ class NetworkManager {
       throw new Error('Введите 4-значный код комнаты.');
     }
 
+    this.intentionalDisconnect = false;
+    this.hasEverConnected = false;
     this.role = 'client';
     this.roomCode = cleanCode;
     this.localPlayerName = playerName.trim() || 'Игрок';
@@ -226,12 +281,16 @@ class NetworkManager {
     void this.requestMicrophoneSilently();
 
     return new Promise((resolve, reject) => {
-      const peer = new Peer({ debug: 0 });
+      const peer = this.createPeerInstance();
       this.peer = peer;
 
+      let settled = false;
       const timeout = window.setTimeout(() => {
-        reject(new Error('Комната не найдена или хост не отвечает.'));
-      }, 12000);
+        if (!settled) {
+          settled = true;
+          reject(new Error('Комната не найдена или хост не отвечает.'));
+        }
+      }, 12_000);
 
       peer.on('open', (myId) => {
         this.localPlayerId = myId;
@@ -240,25 +299,33 @@ class NetworkManager {
 
         conn.on('open', () => {
           window.clearTimeout(timeout);
+          this.hasEverConnected = true;
+          this.lastActivityTs = Date.now();
+          this.stopReconnectLoop();
           this.setupDataConnection(conn, false);
+          this.startClientHeartbeat();
           this.callbacks?.onConnectionStatus?.('connected', `Подключено к комнате ${cleanCode}`);
 
-          // Send join request to host
           conn.send({
             type: 'JOIN_REQUEST',
             playerId: myId,
             playerName: this.localPlayerName,
           } satisfies PeerPacket);
 
-          // Establish persistent audio stream with host if mic ready
           this.callPeerWithStream(hostPeerId);
 
-          resolve({ roomCode: cleanCode, playerId: myId });
+          if (!settled) {
+            settled = true;
+            resolve({ roomCode: cleanCode, playerId: myId });
+          }
         });
 
         conn.on('error', (err) => {
-          window.clearTimeout(timeout);
-          reject(err);
+          if (!settled) {
+            settled = true;
+            window.clearTimeout(timeout);
+            reject(err);
+          }
         });
       });
 
@@ -267,12 +334,17 @@ class NetworkManager {
       });
 
       peer.on('error', (err) => {
-        window.clearTimeout(timeout);
-        this.callbacks?.onConnectionStatus?.(
-          'error',
-          'Не удалось найти комнату с таким кодом.'
-        );
-        reject(err);
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(timeout);
+          this.callbacks?.onConnectionStatus?.(
+            'error',
+            'Не удалось найти комнату с таким кодом.'
+          );
+          reject(err);
+        } else if (!this.intentionalDisconnect) {
+          this.scheduleReconnect(`Переподключаемся к комнате ${cleanCode}…`);
+        }
       });
     });
   }
@@ -283,15 +355,22 @@ class NetworkManager {
     }
 
     conn.on('data', (raw) => {
+      this.lastActivityTs = Date.now();
       if (!raw || typeof raw !== 'object' || !('type' in raw)) return;
       const packet = raw as PeerPacket;
 
-      // Host rebroadcasts reactions & PTT status so everyone in a 2-4 player room sees them
+      if (packet.type === 'PING') {
+        if (conn.open) {
+          conn.send({ type: 'PONG', t: packet.t } satisfies PeerPacket);
+        }
+        return;
+      }
+      if (packet.type === 'PONG') return;
+
       if (this.role === 'host' && (packet.type === 'REACTION' || packet.type === 'PTT_STATUS')) {
         this.broadcastFromHost(packet, conn.peer);
       }
 
-      // If we just received LOBBY_SYNC as a client, ensure voice mesh calls to all other players
       if (packet.type === 'LOBBY_SYNC' && this.role === 'client') {
         this.syncVoiceMesh(packet.players);
       }
@@ -301,18 +380,239 @@ class NetworkManager {
 
     conn.on('close', () => {
       if (isIncomingOnHost) {
-        this.clientConns.delete(conn.peer);
+        if (this.clientConns.get(conn.peer) === conn) {
+          this.clientConns.delete(conn.peer);
+        }
+        this.removeRemoteAudio(conn.peer);
+        this.callbacks?.onPeerDisconnect?.(conn.peer);
+      } else if (this.hostConn === conn) {
+        this.stopClientHeartbeat();
+        this.removeRemoteAudio(conn.peer);
+        if (!this.intentionalDisconnect && this.hasEverConnected) {
+          this.scheduleReconnect('Связь с хостом потеряна — переподключаемся…');
+        } else {
+          this.callbacks?.onPeerDisconnect?.(conn.peer);
+        }
       }
-      this.removeRemoteAudio(conn.peer);
-      this.callbacks?.onPeerDisconnect?.(conn.peer);
+    });
+
+    conn.on('error', () => {
+      if (!isIncomingOnHost && this.hostConn === conn && !this.intentionalDisconnect) {
+        this.stopClientHeartbeat();
+        this.scheduleReconnect('Потеряна связь с хостом — восстанавливаем…');
+      }
     });
   }
+
+  private startClientHeartbeat(): void {
+    this.stopClientHeartbeat();
+    this.lastActivityTs = Date.now();
+    this.pingTimer = window.setInterval(() => {
+      if (this.role !== 'client' || !this.hostConn || !this.hostConn.open) return;
+      if (Date.now() - this.lastActivityTs > HEARTBEAT_TIMEOUT_MS) {
+        this.stopClientHeartbeat();
+        this.scheduleReconnect('Связь пропала (таймаут сети) — переподключаемся…');
+        return;
+      }
+      this.hostConn.send({ type: 'PING', t: Date.now() } satisfies PeerPacket);
+    }, PING_INTERVAL_MS);
+  }
+
+  private stopClientHeartbeat(): void {
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
+  private scheduleReconnect(message: string): void {
+    if (this.intentionalDisconnect || !this.roomCode || this.role === 'none') return;
+    this.callbacks?.onConnectionStatus?.('reconnecting', message);
+
+    if (this.reconnectTimer !== null) return;
+    this.reconnectTimer = window.setInterval(() => {
+      void this.attemptReconnect();
+    }, RECONNECT_INTERVAL_MS);
+
+    void this.attemptReconnect();
+  }
+
+  private stopReconnectLoop(): void {
+    if (this.reconnectTimer !== null) {
+      window.clearInterval(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.isAttemptingReconnect = false;
+  }
+
+  public forceReconnect(): void {
+    if (this.intentionalDisconnect || !this.roomCode || this.role === 'none') return;
+    this.isAttemptingReconnect = false;
+    try {
+      this.peer?.destroy();
+    } catch {
+      // ignore
+    }
+    this.peer = null;
+    this.callbacks?.onConnectionStatus?.('reconnecting', 'Пересоздаём канал связи…');
+    void this.attemptReconnect();
+  }
+
+  private async attemptReconnect(): Promise<void> {
+    if (
+      this.intentionalDisconnect ||
+      this.isAttemptingReconnect ||
+      !this.roomCode ||
+      this.role === 'none'
+    ) {
+      return;
+    }
+
+    if (this.role === 'client' && this.hostConn?.open) {
+      this.stopReconnectLoop();
+      return;
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.callbacks?.onConnectionStatus?.('reconnecting', 'Нет интернета — ждём появления сети…');
+      return;
+    }
+
+    this.isAttemptingReconnect = true;
+
+    try {
+      if (this.role === 'host') {
+        if (this.peer && !this.peer.destroyed && !this.peer.disconnected && this.peer.open) {
+          this.stopReconnectLoop();
+          this.callbacks?.onConnectionStatus?.('connected', `Комната ${this.roomCode} активна`);
+          return;
+        }
+
+        try {
+          this.peer?.destroy();
+        } catch {
+          // ignore
+        }
+        this.peer = null;
+
+        const peer = this.createPeerInstance(`${PEER_PREFIX}${this.roomCode}`);
+        this.peer = peer;
+
+        peer.on('open', (id) => {
+          this.localPlayerId = id;
+          this.stopReconnectLoop();
+          this.callbacks?.onConnectionStatus?.('connected', `Комната ${this.roomCode} восстановлена`);
+        });
+
+        peer.on('connection', (conn) => {
+          this.setupDataConnection(conn, true);
+        });
+
+        peer.on('call', (call) => {
+          this.handleIncomingMediaCall(call);
+        });
+
+        peer.on('error', () => {
+          try {
+            peer.destroy();
+          } catch {
+            // ignore
+          }
+          if (this.peer === peer) this.peer = null;
+          this.isAttemptingReconnect = false;
+        });
+      } else {
+        try {
+          this.hostConn?.close();
+        } catch {
+          // ignore
+        }
+        this.hostConn = null;
+
+        try {
+          this.peer?.destroy();
+        } catch {
+          // ignore
+        }
+        this.peer = null;
+
+        const hostPeerId = `${PEER_PREFIX}${this.roomCode}`;
+        const peer = this.createPeerInstance();
+        this.peer = peer;
+
+        peer.on('open', (myId) => {
+          this.localPlayerId = myId;
+          const conn = peer.connect(hostPeerId, { reliable: true });
+          this.hostConn = conn;
+
+          conn.on('open', () => {
+            this.lastActivityTs = Date.now();
+            this.stopReconnectLoop();
+            this.setupDataConnection(conn, false);
+            this.startClientHeartbeat();
+            this.callbacks?.onConnectionStatus?.('connected', `Связь с комнатой ${this.roomCode} восстановлена`);
+
+            conn.send({
+              type: 'JOIN_REQUEST',
+              playerId: myId,
+              playerName: this.localPlayerName,
+            } satisfies PeerPacket);
+
+            this.callPeerWithStream(hostPeerId);
+          });
+
+          conn.on('error', () => {
+            this.isAttemptingReconnect = false;
+          });
+        });
+
+        peer.on('call', (call) => {
+          this.handleIncomingMediaCall(call);
+        });
+
+        peer.on('error', () => {
+          try {
+            peer.destroy();
+          } catch {
+            // ignore
+          }
+          if (this.peer === peer) this.peer = null;
+          this.isAttemptingReconnect = false;
+        });
+      }
+    } catch {
+      this.isAttemptingReconnect = false;
+    }
+  }
+
+  private handleNetworkBack = (): void => {
+    if (!this.intentionalDisconnect && this.hasEverConnected && !this.isConnected()) {
+      this.forceReconnect();
+    }
+  };
+
+  private handleVisibilityChange = (): void => {
+    if (
+      document.visibilityState === 'visible' &&
+      !this.intentionalDisconnect &&
+      this.hasEverConnected
+    ) {
+      if (!this.isConnected()) {
+        this.forceReconnect();
+      } else if (this.role === 'client' && this.hostConn?.open) {
+        if (Date.now() - this.lastActivityTs > HEARTBEAT_TIMEOUT_MS) {
+          this.forceReconnect();
+        } else {
+          this.hostConn.send({ type: 'PING', t: Date.now() } satisfies PeerPacket);
+        }
+      }
+    }
+  };
 
   private syncVoiceMesh(players: PlayerInfo[]): void {
     if (!this.peer || !this.localStream) return;
     for (const p of players) {
       if (p.id !== this.localPlayerId && !this.mediaCalls.has(p.id)) {
-        // Avoid double-calling by lexicographical peer ID tie-breaker
         if (this.localPlayerId > p.id) {
           this.callPeerWithStream(p.id);
         }
@@ -330,17 +630,15 @@ class NetworkManager {
         this.registerMediaCall(call);
       }
     } catch {
-      // ignore voice call errors so gameplay remains unaffected
+      // ignore
     }
   }
 
   private handleIncomingMediaCall(call: MediaConnection): void {
     try {
-      // Answer with our muted localStream (or answer silently if no mic)
       if (this.localStream) {
         call.answer(this.localStream);
       } else {
-        // Create silent dummy audio stream so we can still receive remote voice!
         const silentStream = this.createSilentMediaStream();
         call.answer(silentStream ?? undefined);
       }
@@ -378,9 +676,7 @@ class NetworkManager {
         this.remoteAudios.set(call.peer, audioEl);
       }
       audioEl.srcObject = remoteStream;
-      void audioEl.play().catch(() => {
-        // Autoplay may wait until user gesture; unlocked on first click
-      });
+      void audioEl.play().catch(() => {});
     });
 
     call.on('close', () => {
@@ -440,6 +736,11 @@ class NetworkManager {
   }
 
   public disconnect(): void {
+    this.intentionalDisconnect = true;
+    this.hasEverConnected = false;
+    this.stopClientHeartbeat();
+    this.stopReconnectLoop();
+
     if (this.analyserRaf !== null) {
       window.cancelAnimationFrame(this.analyserRaf);
       this.analyserRaf = null;
